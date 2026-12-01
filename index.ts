@@ -436,19 +436,14 @@ function toHistoryRecord(
 	return kind !== undefined && blocks.length > 0 ? { entry, branchIndex, kind, toolResult, blocks } : undefined;
 }
 
-/**
- * The records of the range, in branch order. Each tool call's searchable text is built only with
- * `toolCallTexts`, and with `only` just the entries with those IDs are made into records.
- */
+/** The records of the range, in branch order. Each tool call's searchable text is built only with `toolCallTexts`. */
 function buildHistory(
 	range: readonly SessionEntry[],
 	edits: ReadonlyMap<string, ContextEditEntry>,
 	toolCallTexts: boolean,
-	only?: ReadonlySet<string>,
 ): HistoryRecord[] {
 	const records: HistoryRecord[] = [];
 	range.forEach((entry, branchIndex) => {
-		if (only && !only.has(entry.id)) return;
 		const record = toHistoryRecord(entry, branchIndex, edits, toolCallTexts);
 		if (record) records.push(record);
 	});
@@ -913,19 +908,26 @@ function readHistory(params: HistoryReadInput, sessionManager: SessionReader): (
 		throw new Error("maxImages must be greater than 0 when includeImages is true");
 	}
 	const branch = sessionManager.getBranch();
-	// Tool calls are returned as stored, not as searchable text. With around 0 only the requested
-	// records are returned, so only their entries are made into records; edits still come from the
-	// whole branch, and an ID that is not readable gets the same error.
-	const records = buildHistory(
-		branch,
-		latestContextEdits(branch),
-		false,
-		params.around === 0 ? new Set(params.entryIds) : undefined,
-	);
-	// Positions of the readable records by entry ID, for this call only; a repeated ID keeps its first.
+	const edits = latestContextEdits(branch);
+	// An entry is made into a record only when the call reaches it, and then only once: first entries
+	// with a requested ID, then those the ranges walk over. Tool calls are returned as stored, not as
+	// searchable text.
+	const made = new Array<HistoryRecord | null>(branch.length);
+	const recordAt = (index: number): HistoryRecord | null => {
+		let record = made[index];
+		if (record === undefined) {
+			record = toHistoryRecord(branch[index]!, index, edits, false) ?? null;
+			made[index] = record;
+		}
+		return record;
+	};
+	// Each requested ID is read at its first readable entry with that ID. The search stops once every
+	// requested ID is found; an ID with none gets its error from the whole branch.
+	const requested = new Set(params.entryIds);
 	const positionById = new Map<string, number>();
-	for (const [position, record] of records.entries()) {
-		if (!positionById.has(record.entry.id)) positionById.set(record.entry.id, position);
+	for (let index = 0; index < branch.length && positionById.size < requested.size; index++) {
+		const { id } = branch[index]!;
+		if (requested.has(id) && !positionById.has(id) && recordAt(index)) positionById.set(id, index);
 	}
 	const centers: number[] = [];
 	for (const entryId of params.entryIds) {
@@ -933,19 +935,36 @@ function readHistory(params: HistoryReadInput, sessionManager: SessionReader): (
 		if (position === undefined) throw unreadableEntryError(entryId, branch);
 		centers.push(position);
 	}
-	// The ranges are taken in branch order, each from after the positions already taken, so every
-	// position is visited once and overlapping ranges are merged.
+	// The ranges are taken in branch order, and a range takes only what no earlier one took. No walk looks
+	// before `next` again: the walk back looks only from there to the center, and the walk forward goes on
+	// from there, counting the records the center already has after it. So the walks look at each entry at
+	// most once, and every position is taken once.
 	const positions: number[] = [];
+	let at = 0;
+	let next = 0;
 	for (const center of centers.sort((a, b) => a - b)) {
-		const last = Math.min(records.length - 1, center + params.around);
-		for (let index = Math.max((positions.at(-1) ?? -1) + 1, center - params.around); index <= last; index++) {
-			positions.push(index);
+		if (center >= next) {
+			const before: number[] = [];
+			for (let index = center - 1; index >= next && before.length < params.around; index--) {
+				if (recordAt(index)) before.push(index);
+			}
+			for (let index = before.length - 1; index >= 0; index--) positions.push(before[index]!);
+			positions.push(center);
+			next = center + 1;
+		}
+		// Centers come in branch order, so the center's place among the positions only moves forward.
+		while (positions[at]! < center) at += 1;
+		for (let after = positions.length - 1 - at; next < branch.length && after < params.around; next++) {
+			if (recordAt(next)) {
+				positions.push(next);
+				after += 1;
+			}
 		}
 	}
 
 	const images: ImageContent[] = [];
 	const lines = positions.map((position) => {
-		const { entry, kind, toolResult, blocks } = records[position]!;
+		const { entry, kind, toolResult, blocks } = made[position]!;
 		return toJson({
 			entryId: entry.id,
 			timestamp: entry.timestamp,

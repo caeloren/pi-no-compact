@@ -436,20 +436,6 @@ function toHistoryRecord(
 	return kind !== undefined && blocks.length > 0 ? { entry, branchIndex, kind, toolResult, blocks } : undefined;
 }
 
-/** The records of the range, in branch order. Each tool call's searchable text is built only with `toolCallTexts`. */
-function buildHistory(
-	range: readonly SessionEntry[],
-	edits: ReadonlyMap<string, ContextEditEntry>,
-	toolCallTexts: boolean,
-): HistoryRecord[] {
-	const records: HistoryRecord[] = [];
-	range.forEach((entry, branchIndex) => {
-		const record = toHistoryRecord(entry, branchIndex, edits, toolCallTexts);
-		if (record) records.push(record);
-	});
-	return records;
-}
-
 // ---------------------------------------------------------------------------
 // Compaction
 // ---------------------------------------------------------------------------
@@ -745,7 +731,7 @@ function decodeCursor(cursor: string): CursorState {
 }
 
 /** Tells entry IDs apart for a cursor; see createEntryIdentity. */
-type EntryIdentity = (id: unknown) => unknown;
+type EntryIdentity = (id: unknown) => string | readonly [string, string] | readonly [string, string, number];
 
 /**
  * Tells entry IDs apart as Pi does, by the ID value itself. A string stays that string, so normal
@@ -775,7 +761,8 @@ function createEntryIdentity(): EntryIdentity {
 /**
  * Identifies the latest context edit of each entry in range by the edit's own entry ID, told apart as
  * Pi tells entries apart. Pi never changes an entry, so another edit means a new edit or another
- * branch; the replacement is not read.
+ * branch; the replacement is not read. An identity is a string or a flat array, so JSON.stringify
+ * writes it whole however deeply a damaged ID nests.
  */
 function contextEditFingerprint(
 	range: readonly SessionEntry[],
@@ -785,7 +772,7 @@ function contextEditFingerprint(
 	const hash = createHash("sha256");
 	for (const entry of range) {
 		const edit = edits.get(entry.id);
-		if (edit) hash.update(`${toJson([identity(entry.id), identity(edit.id)])}\n`);
+		if (edit) hash.update(`${JSON.stringify([identity(entry.id), identity(edit.id)])}\n`);
 	}
 	return hash.digest("base64url");
 }
@@ -841,16 +828,36 @@ function searchHistory(params: HistorySearchInput, sessionManager: SessionReader
 	const matcher = createMatcher(params.query, params.match);
 	// Only a search with a query that includes tool calls compares their searchable text.
 	const toolCallTexts = params.query !== null && kinds.includes("tool_call");
-	const hits: { record: HistoryRecord; block: HistoryBlock; key: SortKey }[] = [];
-	for (const record of buildHistory(range, edits, toolCallTexts)) {
-		for (const block of record.blocks) {
-			if (!kinds.includes(block.kind)) continue;
+	// Entries are made into records and searched one at a time, so the plugin holds the record and the
+	// searchable text of one entry at a time. A hit keeps the entry and what its result shows, not the
+	// record, its blocks or their searchable text. The session still holds the stored content, and the
+	// runtime decides when what the plugin lets go is freed.
+	const hits: {
+		readonly entry: SessionEntry;
+		readonly kind: HistoryKind;
+		readonly toolName: string | null;
+		readonly derived: boolean;
+		readonly key: SortKey;
+	}[] = [];
+	range.forEach((entry, branchIndex) => {
+		const record = toHistoryRecord(entry, branchIndex, edits, toolCallTexts);
+		if (!record) return;
+		for (const { blockIndex, kind, text, toolName, image } of record.blocks) {
+			if (!kinds.includes(kind)) continue;
 			// Images are never searched; browsing lists their blocks too.
-			if (block.image && params.query !== null) continue;
-			const score = matcher.score(block.text);
-			if (score > 0) hits.push({ record, block, key: [score, record.branchIndex, block.blockIndex] });
+			if (image && params.query !== null) continue;
+			const score = matcher.score(text);
+			if (score > 0) {
+				hits.push({
+					entry,
+					kind,
+					toolName,
+					derived: record.kind === "branch_summary",
+					key: [score, branchIndex, blockIndex],
+				});
+			}
 		}
-	}
+	});
 	hits.sort((a, b) => compareKeys(params.order, a.key, b.key));
 	let start = 0;
 	if (cursor) {
@@ -879,13 +886,13 @@ function searchHistory(params: HistorySearchInput, sessionManager: SessionReader
 		query: params.query,
 		match: params.match,
 		totalMatches: hits.length,
-		matches: page.map(({ record, block }) => ({
-			entryId: record.entry.id,
-			blockIndex: block.blockIndex,
-			timestamp: record.entry.timestamp,
-			kind: block.kind,
-			toolName: block.toolName,
-			derived: record.kind === "branch_summary",
+		matches: page.map(({ entry, kind, toolName, derived, key }) => ({
+			entryId: entry.id,
+			blockIndex: key[2],
+			timestamp: entry.timestamp,
+			kind,
+			toolName,
+			derived,
 		})),
 		nextCursor,
 	});
@@ -921,8 +928,9 @@ function readHistory(params: HistoryReadInput, sessionManager: SessionReader): (
 		}
 		return record;
 	};
-	// Each requested ID is read at its first readable entry with that ID. The search stops once every
-	// requested ID is found; an ID with none gets its error from the whole branch.
+	// Each requested ID is read once, at its first readable entry with that ID. The search stops once
+	// every requested ID is found. An ID with none gets its error from the whole branch; the first such
+	// ID, in the order asked, is the one reported.
 	const requested = new Set(params.entryIds);
 	const positionById = new Map<string, number>();
 	for (let index = 0; index < branch.length && positionById.size < requested.size; index++) {
@@ -930,7 +938,7 @@ function readHistory(params: HistoryReadInput, sessionManager: SessionReader): (
 		if (requested.has(id) && !positionById.has(id) && recordAt(index)) positionById.set(id, index);
 	}
 	const centers: number[] = [];
-	for (const entryId of params.entryIds) {
+	for (const entryId of requested) {
 		const position = positionById.get(entryId);
 		if (position === undefined) throw unreadableEntryError(entryId, branch);
 		centers.push(position);

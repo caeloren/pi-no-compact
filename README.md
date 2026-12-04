@@ -95,7 +95,7 @@ Argument types, required fields and ranges are checked by Pi before the tools ru
 - After the plugin is removed, earlier compaction entries still contain the fixed instruction, which names `history_search` and `history_read`. Those tools no longer exist, so calls to them fail with Pi's `Tool ... not found` error. Removing the plugin does not change or damage the session; it stays readable and usable.
 - The plugin is downloaded only through git, and the package has only four files: `LICENSE`, `README.md`, `package.json` and `index.ts`. It has no dependencies, so the dependency install that Pi runs in the checkout has nothing to download. With npm, Pi's default, that install only writes a `package-lock.json` there. `"private": true` keeps the package off npm.
 - Works on macOS, Windows and Linux. The plugin has no platform-specific code, and CRLF line endings, which Git uses on Windows by default, do not change its behavior.
-- Only the latest Pi release is supported; checked with Pi 1.7.0.
+- Only the latest Pi release is supported; checked with Pi 1.8.0.
 - Licensed under the Sustainable Use License 1.0 (`SUL-1.0`); see `LICENSE`.
 
 
